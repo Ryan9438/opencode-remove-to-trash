@@ -15,8 +15,6 @@ BOUNDARY.add(")")
 BOUNDARY.add("{")
 BOUNDARY.add("}")
 BOUNDARY.add("!")
-SEGMENT_END.add("{")
-SEGMENT_END.add("}")
 const PREFIX_WORDS = new Set([
   "xargs",
   "command",
@@ -212,7 +210,7 @@ function findBlockedCommandInner(command: string, depth: number): string | undef
     let i = 0
     while (i < words.length) {
       const value = words[i]!.value
-      if (PREFIX_WORDS.has(baseName(value)) || ASSIGNMENT.test(value) || value === "{") {
+      if (PREFIX_WORDS.has(baseName(value)) || ASSIGNMENT.test(value) || value === "{" || value === "!") {
         i++
         continue
       }
@@ -377,7 +375,11 @@ function findSegmentEnd(cmd: string, from: number): number {
       i++
       continue
     }
-    if (c === "\\") {\n      i++\n      continue\n    }\n    if (c === "'") {
+    if (c === "\\") {
+      i += 2
+      continue
+    }
+    if (c === "'") {
       single = true
       i++
       continue
@@ -387,7 +389,13 @@ function findSegmentEnd(cmd: string, from: number): number {
       i++
       continue
     }
-    iffunction stripFlags(cmd: string, from: number, to: number): string | null {
+    if (SEGMENT_END.has(c)) return i
+    i++
+  }
+  return i
+}
+
+function stripFlags(cmd: string, from: number, to: number): string | null {
   let cursor = from
   for (;;) {
     let start = cursor
@@ -396,7 +404,7 @@ function findSegmentEnd(cmd: string, from: number): number {
     let end = start
     while (end < to && cmd[end] !== " " && cmd[end] !== "\t") end++
     const token = cmd.slice(start, end)
-    if (token === "--") return cmd.slice(start, to)
+    if (token === "--") return cmd.slice(cursor, to)
     if (/^--?[A-Za-z0-9]/.test(token)) {
       cursor = end
       continue

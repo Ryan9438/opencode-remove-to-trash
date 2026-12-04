@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { FALLBACK_TRASH, findBlockedCommand, resolvePatchDeletePaths, rewriteRmCommand, splitPatchDeletes } from "./rm-to-trash.ts"
@@ -237,7 +237,7 @@ describe("security regression coverage", () => {
     const root = mkdtempSync(join(tmpdir(), "rm-to-trash-paths-"))
     mkdirSync(join(root, "src"))
     writeFileSync(join(root, "src", "file.ts"), "content")
-    expect(resolvePatchDeletePaths(["src/file.ts"], root)).toEqual([join(root, "src", "file.ts")])
+    expect(resolvePatchDeletePaths(["src/file.ts"], root)).toEqual([join(realpathSync(root), "src", "file.ts")])
     expect(() => resolvePatchDeletePaths(["../outside.txt"], root)).toThrow()
     expect(() => resolvePatchDeletePaths([join(root, "src", "file.ts")], root)).toThrow()
     expect(() => resolvePatchDeletePaths(["."], root)).toThrow()
@@ -251,7 +251,7 @@ describe("security regression coverage", () => {
   })
 
   test("fallback handles XDG defaults and option terminator", () => {
-    expect(FALLBACK_TRASH).toContain('data=$XDG_DATA_HOME')
+    expect(FALLBACK_TRASH).toContain('data=${XDG_DATA_HOME:-}')
     expect(FALLBACK_TRASH).toContain('if [ "$#" -gt 0 ] && [ "$1" = "--" ]; then shift; fi')
     expect(FALLBACK_TRASH).toContain("mv -n --")
   })
