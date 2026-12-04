@@ -15,7 +15,7 @@ Deleted files stay recoverable, so a wrong delete is no longer a disaster.
 - **No false positives**: strings like `echo rm foo`, `'rm ...'`, `"rm ..."`, or `confirm` are left untouched; quotes and escapes are parsed correctly.
 - **Cross-platform backends**: prefers macOS `trash` and Linux `trash-put` / `gio trash`.
 - **Built-in fallback, zero install**: when no backend is found, the plugin generates a pure `sh` trash script and uses it automatically.
-- **Blocks permanent-deletion bypasses**: rejects commands that would empty the Trash or delete around `rm` (see [Guardrails](#guardrails)).
+- **Blocks common permanent-deletion bypasses**: rejects absolute/obfuscated `rm`, nested shell deletion, common interpreter deletion APIs, Git destructive cleanup, `rsync --delete`, and Trash-empty operations.
 - **No runtime dependencies**: the plugin uses only Node built-ins and runs as a single file.
 
 ---
@@ -26,7 +26,7 @@ The plugin hooks `tool.execute.before` and rewrites tool arguments before they r
 
 | Tool | Behavior |
 | --- | --- |
-| `bash` / `shell` | A small lexer finds `rm` in command position, replaces it with `trash`, and strips its flags |
+| `bash` / `shell` | A command scanner checks common destructive bypasses and rewrites supported command-position `rm` calls to the selected Trash backend |
 | `apply_patch` / `patch` | Extracts paths from `*** Delete File:` lines, moves them to the Trash, and removes those lines; if only deletions remain, the patch ends there |
 
 Rewrite examples:
@@ -51,7 +51,7 @@ The guarantee is simple: **nothing the assistant deletes should be permanent**. 
 - **Deleting Trash directories**: `rm -rf ~/.Trash`, `rm -rf ~/.local/share/Trash`
 - **`rm` bypasses**: absolute paths (`/bin/rm`, `/usr/bin/rm`), `busybox rm`
 - **Other permanent deletes**: `unlink`, `shred`, `srm`, `wipe`, `find … -delete`
-- **Indirect deletes**: `sudo rm`, `bash -c "rm …"`, Python `os.remove` / `shutil.rmtree`, Node `fs.rmSync` / `unlinkSync`
+- **Indirect deletes**: `sudo` / `doas rm`, nested shell and `eval` deletion, Python / Node / Ruby / Perl / PHP deletion APIs, `git clean`, `git reset --hard`, and `rsync --delete`
 
 Reversible commands keep working: `rm <paths>` (rewritten to the Trash), `trash <paths>`, and `find … -exec rm {} +` (rewritten in place).
 
@@ -67,7 +67,7 @@ The rejection message explains why, so the assistant can switch to a reversible 
   2. Linux: `trash-put` (`trash-cli`) or `gio trash` (`glib2`)
   3. Otherwise: **built-in fallback** — the plugin writes a pure `sh` script to `~/.cache/opencode/rm-to-trash/trash`; on macOS it moves files to `~/.Trash`, on Linux it follows the XDG spec and moves them to `~/.local/share/Trash` (with `.trashinfo`)
 
-In other words, users do not have to install anything. The plugin only disables itself if the cache directory is not writable.
+In other words, users do not have to install anything. If backend initialization fails, the hook remains active and blocks rewritten deletes instead of silently allowing them.
 
 > On Windows, use it through a WSL Linux environment.
 
@@ -154,7 +154,7 @@ bun test        # unit tests
 bun run typecheck
 ```
 
-The core logic lives in the pure functions `rewriteRmCommand()` and `splitPatchDeletes()`, which are independently testable.
+The core logic lives in the pure functions `rewriteRmCommand()`, `findBlockedCommand()`, `splitPatchDeletes()`, and `resolvePatchDeletePaths()`, which are independently testable. Patch deletion paths are constrained to the OpenCode workspace and passed to Trash backends after an option terminator.
 
 ---
 

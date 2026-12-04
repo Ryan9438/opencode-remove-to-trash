@@ -15,7 +15,7 @@
 - **不误伤字符串**：`echo rm foo`、`'rm ...'`、`"rm ..."`、`confirm` 之类不会被改写；引号与转义都被正确解析。
 - **跨平台后端**：优先使用 macOS 的 `trash`、Linux 的 `trash-put` / `gio trash`。
 - **内置回退，无需安装**：找不到上述后端时，插件会自动生成一个纯 `sh` 的废纸篓脚本作为后端，开箱即用。
-- **拦截绕过永久删除的操作**：拒绝清空废纸篓或绕开 `rm` 的删除命令（见[安全边界](#安全边界)）。
+- **拦截常见永久删除绕过**：拒绝绝对路径或混淆形式的 `rm`、嵌套 Shell 删除、常见解释器删除 API、Git 破坏性清理、`rsync --delete` 及清空废纸篓操作。
 - **零运行时依赖**：插件只使用 Node 内置模块，单文件即可运行。
 
 ---
@@ -26,7 +26,7 @@
 
 | 工具 | 行为 |
 | --- | --- |
-| `bash` / `shell` | 用小型词法扫描器找到命令位置上的 `rm`，替换为 `trash` 并去掉其标志 |
+| `bash` / `shell` | 检查常见破坏性删除绕过，并将支持的命令位置 `rm` 改写为已选定的 Trash 后端 |
 | `apply_patch` / `patch` | 抽出 `*** Delete File:` 的路径移入废纸篓，并从补丁文本中删掉这些行；若补丁只剩删除操作，则直接结束 |
 
 改写示例：
@@ -51,7 +51,7 @@ sudo rm -rf /tmp/x               ->  sudo rm -rf /tmp/x (不变)
 - **删除废纸篓目录**：`rm -rf ~/.Trash`、`rm -rf ~/.local/share/Trash`
 - **绕过 `rm`**：绝对路径（`/bin/rm`、`/usr/bin/rm`）、`busybox rm`
 - **其他永久删除**：`unlink`、`shred`、`srm`、`wipe`、`find … -delete`
-- **间接删除**：`sudo rm`、`bash -c "rm …"`、Python 的 `os.remove` / `shutil.rmtree`、Node 的 `fs.rmSync` / `unlinkSync`
+- **间接删除**：`sudo` / `doas rm`、嵌套 Shell 与 `eval` 删除、Python / Node / Ruby / Perl / PHP 删除 API、`git clean`、`git reset --hard` 和 `rsync --delete`
 
 可逆命令照常工作：`rm <路径>`（改写为移入废纸篓）、`trash <路径>`、`find … -exec rm {} +`（就地改写）。
 
@@ -154,7 +154,7 @@ bun test        # 单元测试
 bun run typecheck
 ```
 
-核心逻辑是纯函数 `rewriteRmCommand()` 与 `splitPatchDeletes()`，可独立测试。
+核心逻辑包括 `rewriteRmCommand()`、`findBlockedCommand()`、`splitPatchDeletes()` 和 `resolvePatchDeletePaths()`，均可独立测试。Patch 删除路径会限制在 OpenCode 工作区内，并在传递给 Trash 后端前添加选项终止符。
 
 ---
 
