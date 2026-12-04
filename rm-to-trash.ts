@@ -1,7 +1,7 @@
-import { chmodSync, existsSync, mkdirSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs"
 import { execFile, spawnSync } from "node:child_process"
 import { homedir } from "node:os"
-import { join } from "node:path"
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { promisify } from "node:util"
 
 const execFileAsync = promisify(execFile)
@@ -11,6 +11,12 @@ const PATCH_TOOLS = new Set(["apply_patch", "patch"])
 
 const BOUNDARY = new Set(["\n", ";", "|", "&", "(", "`"])
 const SEGMENT_END = new Set(["\n", ";", "|", "&", ")", "`"])
+BOUNDARY.add(")")
+BOUNDARY.add("{")
+BOUNDARY.add("}")
+BOUNDARY.add("!")
+SEGMENT_END.add("{")
+SEGMENT_END.add("}")
 const PREFIX_WORDS = new Set([
   "xargs",
   "command",
@@ -57,6 +63,11 @@ function splitSegments(command: string): string[] {
       if (ch === '"') double = false
       continue
     }
+    if (ch === "\\") {
+      current += ch + (command[i + 1] ?? "")
+      i++
+      continue
+    }
     if (ch === "'") {
       single = true
       current += ch
@@ -78,89 +89,217 @@ function splitSegments(command: string): string[] {
   return segments
 }
 
-function baseName(token: string): string {
-  const clean = token.replace(/^["']|["']$/g, "")
-  const slash = clean.lastIndexOf("/")
-  return slash >= 0 ? clean.slice(slash + 1) : clean
+type ShellWord = { raw: string; value: string }
+
+function parseShellWords(segment: string): ShellWord[] {
+  const words: ShellWord[] = []
+  let raw = ""
+  let value = ""
+  let single = false
+  let double = false
+  const flush = () => {
+    if (raw) words.push({ raw, value })
+    raw = ""
+    value = ""
+  }
+
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i]!
+    if (single) {
+      raw += ch
+      if (ch === "'") single = false
+      else value += ch
+      continue
+    }
+    if (double) {
+      raw += ch
+      if (ch === "\\") {
+        const next = segment[i + 1] ?? ""
+        raw += next
+        value += next
+        i++
+      } else if (ch === '"') {
+        double = false
+      } else {
+        value += ch
+      }
+      continue
+    }
+    if (ch === "\\") {
+      raw += ch
+      const next = segment[i + 1] ?? ""
+      raw += next
+      value += next
+      i++
+      continue
+    }
+    if (ch === "'") {
+      raw += ch
+      single = true
+      continue
+    }
+    if (ch === '"') {
+      raw += ch
+      double = true
+      continue
+    }
+    if (ch === " " || ch === "\t" || ch === "\r") {
+      flush()
+      continue
+    }
+    raw += ch
+    value += ch
+  }
+  flush()
+  return words
 }
 
-export function findBlockedCommand(command: string): string | undefined {
-  for (const segment of splitSegments(command)) {
-    const trimmed = segment.trim()
-    if (!trimmed) continue
+function baseName(token: string): string {
+  const slash = token.lastIndexOf("/")
+  return slash >= 0 ? token.slice(slash + 1) : token
+}
 
-    const words = trimmed.split(/\s+/)
+const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/
+const SHELL_NAMES = new Set(["bash", "sh", "zsh", "dash", "ksh", "fish"])
+
+function containsRmCommand(command: string, depth: number): boolean {
+  if (depth > 8) return true
+  if (findBlockedCommandInner(command, depth) !== undefined) return true
+  return rewriteRmCommand(command) !== command
+}
+
+function findBlockedCommandInner(command: string, depth: number): string | undefined {
+  if (depth > 8) return "nested command depth limit"
+
+  const tick = String.fromCharCode(96)
+  const nestedPatterns = [/\$\(([^()]*)\)/g, new RegExp(tick + "([^" + tick + "]*)" + tick, "g")]
+  for (const pattern of nestedPatterns) {
+    for (const match of command.matchAll(pattern)) {
+      if (match[1] && containsRmCommand(match[1], depth + 1)) {
+        return "nested command substitution containing a deletion command"
+      }
+    }
+  }
+
+  for (const segment of splitSegments(command)) {
+    const words = parseShellWords(segment.trim())
+    if (words.length === 0) continue
+
+    for (let j = 0; j < words.length; j++) {
+      const name = baseName(words[j]!.value)
+      if (name === "eval") {
+        const nested = words.slice(j + 1).map((word) => word.value).join(" ")
+        if (containsRmCommand(nested, depth + 1)) return "eval containing a deletion command"
+      }
+      if (name === "env") {
+        const sIndex = words.findIndex((word, index) => index > j && word.value === "-S")
+        if (sIndex >= 0 && words[sIndex + 1] &&
+            containsRmCommand(words[sIndex + 1]!.value, depth + 1)) {
+          return "env -S containing a deletion command"
+        }
+      }
+      if (SHELL_NAMES.has(name)) {
+        for (let k = j + 1; k < words.length - 1; k++) {
+          const option = words[k]!.value
+          if (option.startsWith("-") && /c/.test(option.replace(/^-+/, "")) &&
+              containsRmCommand(words[k + 1]!.value, depth + 1)) {
+            return "nested shell containing a deletion command"
+          }
+        }
+      }
+    }
+
     let i = 0
-    while (i < words.length && PREFIX_WORDS.has(baseName(words[i]!))) i++
+    while (i < words.length) {
+      const value = words[i]!.value
+      if (PREFIX_WORDS.has(baseName(value)) || ASSIGNMENT.test(value) || value === "{") {
+        i++
+        continue
+      }
+      break
+    }
     if (i >= words.length) continue
 
-    const rawName = words[i]!
-    const name = baseName(rawName)
-    const rest = words.slice(i + 1).join(" ")
+    const rawName = words[i]!.raw
+    const name = baseName(words[i]!.value)
+    const restWords = words.slice(i + 1)
+    const rest = restWords.map((word) => word.value).join(" ")
 
+    if (name === "sudo" || name === "doas") {
+      if (restWords.some((word) => baseName(word.value) === "rm")) return name + " rm"
+      continue
+    }
     if (name === "rm") {
-      if (rawName.includes("/")) return "absolute-path rm"
-      if (/(?:\.Trash\b|\.local\/share\/Trash\b)/.test(rest)) {
+      if (rawName !== "rm" || rawName.includes("/")) return "obfuscated or absolute-path rm"
+      if (/(?:\.Trash\b|\.local\/share\/Trash\b)/i.test(rest)) {
         return "deleting the Trash directory"
       }
       continue
     }
-
     if (name === "osascript") {
       if (/\b(?:empty|delete)\b[\s\S]*\btrash\b/i.test(rest)) {
         return "emptying or deleting the Trash via osascript"
       }
       continue
     }
-
     if (name === "trash-empty") return "trash-empty"
-
     if (name === "gio") {
-      if (/^trash\b/.test(rest) && /\s(?:--empty|-e)\b/.test(rest)) {
+      if (/^trash\b/.test(rest) && /(?:^|\s)(?:--empty|-e)(?:\s|$)/.test(rest)) {
         return "gio trash --empty"
       }
       continue
     }
-
-    if (name === "busybox") {
-      if (baseName(words[i + 1] ?? "") === "rm") return "busybox rm"
+    if (name === "busybox" || name === "toybox") {
+      if (restWords.some((word) => baseName(word.value) === "rm")) return name + " rm"
       continue
     }
-
-    if (name === "unlink" || name === "shred" || name === "srm" || name === "wipe") {
-      return "permanent-delete command"
-    }
-
+    if (["unlink", "shred", "srm", "wipe"].includes(name)) return "permanent-delete command"
     if (name === "find") {
-      if (/\s-delete\b/.test(rest)) return "find -delete"
-      continue
-    }
-
-    if (name === "sudo") {
-      if (words.slice(i + 1).some((word) => baseName(word) === "rm")) return "sudo rm"
-      continue
-    }
-
-    if (name === "bash" || name === "sh" || name === "zsh" || name === "dash") {
-      if (/-c\b/.test(rest) && /\brm\b/.test(rest)) return "nested shell rm"
-      continue
-    }
-
-    if (/^python[0-9.]*$/.test(name)) {
-      if (/\b(?:os\.remove|os\.unlink|shutil\.rmtree)\b/.test(rest)) {
-        return "Python deletion API"
+      if (/(?:^|\s)-delete(?:\s|$)/.test(rest)) return "find -delete"
+      const execMatch = rest.match(/(?:^|\s)-(?:exec|execdir)\s+([\s\S]*?)(?:\s+\\?;|\s+\+|$)/)
+      if (execMatch) {
+        const blocked = findBlockedCommandInner(execMatch[1]!, depth + 1)
+        if (blocked) return blocked
       }
       continue
     }
-
-    if (name === "node") {
-      if (/\b(?:fs\.rmSync|fs\.rm\b|rmSync|unlinkSync|rmdirSync)\b/.test(rest)) {
-        return "Node deletion API"
+    if (name === "git") {
+      if (/\bclean\b/.test(rest) || /\breset\b[\s\S]*--hard\b/.test(rest)) {
+        return "git command that permanently removes working-tree data"
       }
       continue
+    }
+    if (name === "rsync" && /(?:^|\s)--delete(?:-[a-z]+)?(?:\s|$)/i.test(rest)) {
+      return "rsync --delete"
+    }
+    if (name === "truncate" && /(?:^|\s)-s(?:ize)?(?:=|\s+)0(?:\s|$)/.test(rest)) {
+      return "truncate to zero"
+    }
+    if (name === "dd" && /(?:^|\s)of=/.test(rest)) return "dd output overwrite"
+    if (/^python[0-9.]*$/.test(name) &&
+        /\b(?:os\.(?:remove|unlink|rmdir)|shutil\.rmtree|Path\([^)]*\)\.(?:unlink|rmdir)|\.unlink\(|\.rmdir\()\b/.test(rest)) {
+      return "Python deletion API"
+    }
+    if (["node", "bun", "deno"].includes(name) &&
+        /\b(?:fs\.)?(?:promises\.)?(?:rm|unlink|rmdir)(?:Sync)?\s*\(|\b(?:rmSync|unlinkSync|rmdirSync)\s*\(/.test(rest)) {
+      return "JavaScript filesystem deletion API"
+    }
+    if (name === "ruby" &&
+        /\b(?:FileUtils\.(?:rm|rm_r|rm_rf)|File\.(?:delete|unlink)|Dir\.(?:rmdir|delete))\b/.test(rest)) {
+      return "Ruby deletion API"
+    }
+    if (name === "perl" && /\bunlink\s*(?:\(|\$|["'])/.test(rest)) return "Perl unlink"
+    if (name === "php" && /\b(?:unlink|rmdir)\s*\(/.test(rest)) return "PHP deletion API"
+    if ((name === "powershell" || name === "pwsh") && /\bRemove-Item\b/i.test(rest)) {
+      return "PowerShell Remove-Item"
     }
   }
+
   return undefined
+}
+
+export function findBlockedCommand(command: string): string | undefined {
+  return findBlockedCommandInner(command, 0)
 }
 
 interface Backend {
