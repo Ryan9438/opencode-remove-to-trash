@@ -307,53 +307,7 @@ interface Backend {
   builtin: boolean
 }
 
-export const FALLBACK_TRASH = `#!/bin/sh
-set -eu
-
-move_one() {
-  src=$1
-  dir=$2
-  base=$(basename -- "$src")
-  dest="$dir/$base"
-  i=1
-  while [ -e "$dest" ] || [ -L "$dest" ]; do
-    dest="$dir/$base $i"
-    i=$((i + 1))
-  done
-  mv -- "$src" "$dest"
-  printf '%s\\n' "$dest"
-}
-
-os=$(uname -s)
-if [ "$os" = "Darwin" ]; then
-  root="$HOME/.Trash"
-  mkdir -p "$root"
-  for p in "$@"; do
-    [ -e "$p" ] || [ -L "$p" ] || continue
-    move_one "$p" "$root" >/dev/null
-  done
-  exit 0
-fi
-
-data=$XDG_DATA_HOME
-[ -n "$data" ] || data="$HOME/.local/share"
-root="$data/Trash"
-files="$root/files"
-info="$root/info"
-mkdir -p "$files" "$info"
-now=$(date +%Y-%m-%dT%H:%M:%S)
-for p in "$@"; do
-  [ -e "$p" ] || [ -L "$p" ] || continue
-  parent=$(dirname -- "$p")
-  abs=$(cd -- "$parent" && pwd)/$(basename -- "$p")
-  dest=$(move_one "$p" "$files")
-  name=$(basename -- "$dest")
-  enc=$(printf '%s' "$abs" | sed -e 's/%/%25/g' -e 's/ /%20/g' -e 's/#/%23/g')
-  printf '[Trash Info]\\n' > "$info/$name.trashinfo"
-  printf 'Path=%s\\n' "$enc" >> "$info/$name.trashinfo"
-  printf 'DeletionDate=%s\\n' "$now" >> "$info/$name.trashinfo"
-done
-`
+export const FALLBACK_TRASH = "#!/bin/sh\nset -eu\n\nmove_one() {\n  src=$1\n  dir=$2\n  base=$(basename -- \"$src\")\n  dest=\"$dir/$base\"\n  i=1\n  while :; do\n    if mv -n -- \"$src\" \"$dest\"; then\n      if [ ! -e \"$src\" ] && [ ! -L \"$src\" ]; then\n        printf '%s\\n' \"$dest\"\n        return 0\n      fi\n    fi\n    if [ ! -e \"$dest\" ] && [ ! -L \"$dest\" ]; then return 1; fi\n    dest=\"$dir/$base $i\"\n    i=$((i + 1))\n  done\n}\n\nif [ \"$#\" -gt 0 ] && [ \"$1\" = \"--\" ]; then shift; fi\nos=$(uname -s)\nif [ \"$os\" = \"Darwin\" ]; then\n  root=\"$HOME/.Trash\"\n  mkdir -p \"$root\"\n  for p in \"$@\"; do\n    [ -e \"$p\" ] || [ -L \"$p\" ] || continue\n    move_one \"$p\" \"$root\" >/dev/null\n  done\n  exit 0\nfi\n\ndata=$XDG_DATA_HOME\n[ -n \"$data\" ] || data=\"$HOME/.local/share\"\nroot=\"$data/Trash\"\nfiles=\"$root/files\"\ninfo=\"$root/info\"\nmkdir -p \"$files\" \"$info\"\nnow=$(date +%Y-%m-%dT%H:%M:%S)\nfor p in \"$@\"; do\n  [ -e \"$p\" ] || [ -L \"$p\" ] || continue\n  parent=$(dirname -- \"$p\")\n  abs=$(cd -- \"$parent\" && pwd -P)/$(basename -- \"$p\")\n  dest=$(move_one \"$p\" \"$files\")\n  name=$(basename -- \"$dest\")\n  enc=$(printf '%s' \"$abs\" | sed -e 's/%/%25/g' -e 's/ /%20/g' -e 's/#/%23/g')\n  printf '[Trash Info]\\n' > \"$info/$name.trashinfo\"\n  printf 'Path=%s\\n' \"$enc\" >> \"$info/$name.trashinfo\"\n  printf 'DeletionDate=%s\\n' \"$now\" >> \"$info/$name.trashinfo\"\ndone\n"
 
 function fallbackTrashPath(): string {
   const cache = process.env.XDG_CACHE_HOME || join(homedir(), ".cache")
@@ -385,6 +339,10 @@ function resolveTrash(): Backend | undefined {
   }
 }
 
+function shellQuote(value: string): string {
+  return "'" + value.replace(/'/g, "'\\''") + "'"
+}
+
 function isCommandPosition(cmd: string, i: number): boolean {
   let k = i
   while (k > 0 && (cmd[k - 1] === " " || cmd[k - 1] === "\t")) k--
@@ -394,7 +352,7 @@ function isCommandPosition(cmd: string, i: number): boolean {
   while (b > 0 && !BOUNDARY.has(cmd[b - 1]!)) b--
   const tokens = cmd.slice(b, k).split(/[ \t]+/).filter(Boolean)
   if (tokens.length === 0) return false
-  if (PREFIX_WORDS.has(tokens[0]!)) return true
+  if (PREFIX_WORDS.has(baseName(tokens[0]!)) || ASSIGNMENT.test(tokens[0]!)) return true
   const last = tokens[tokens.length - 1]!
   return last.endsWith("-exec") || last.endsWith("-execdir")
 }
@@ -419,7 +377,7 @@ function findSegmentEnd(cmd: string, from: number): number {
       i++
       continue
     }
-    if (c === "'") {
+    if (c === "\\") {\n      i++\n      continue\n    }\n    if (c === "'") {
       single = true
       i++
       continue
@@ -429,40 +387,25 @@ function findSegmentEnd(cmd: string, from: number): number {
       i++
       continue
     }
-    if (SEGMENT_END.has(c)) return i
-    i++
-  }
-  return i
-}
-
-function stripFlags(cmd: string, from: number, to: number): string | null {
-  let s = from
-  let sawDoubleDash = false
+    iffunction stripFlags(cmd: string, from: number, to: number): string | null {
+  let cursor = from
   for (;;) {
-    if (sawDoubleDash) break
-    let k = s
-    while (k < to && (cmd[k] === " " || cmd[k] === "\t")) k++
-    if (k >= to) break
-    let t = k
-    while (t < to && cmd[t] !== " " && cmd[t] !== "\t") t++
-    const token = cmd.slice(k, t)
-    if (token === "--") {
-      s = t
-      sawDoubleDash = true
-      continue
-    }
+    let start = cursor
+    while (start < to && (cmd[start] === " " || cmd[start] === "\t")) start++
+    if (start >= to) return null
+    let end = start
+    while (end < to && cmd[end] !== " " && cmd[end] !== "\t") end++
+    const token = cmd.slice(start, end)
+    if (token === "--") return cmd.slice(start, to)
     if (/^--?[A-Za-z0-9]/.test(token)) {
-      s = t
+      cursor = end
       continue
     }
-    break
+    return cmd.slice(cursor, to)
   }
-  const rest = cmd.slice(s, to)
-  if (rest.trim() === "") return null
-  return rest
 }
 
-export function rewriteRmCommand(command: string): string {
+export function rewriteRmCommand(command: string, trashCommand = "trash"): string {
   let out = ""
   let i = 0
   let single = false
@@ -507,7 +450,7 @@ export function rewriteRmCommand(command: string): string {
       const end = findSegmentEnd(command, i + 2)
       const rest = stripFlags(command, i + 2, end)
       if (rest !== null) {
-        out += "trash" + rest
+        out += trashCommand + rest
         i = end
         continue
       }
@@ -527,6 +470,38 @@ export function splitPatchDeletes(patchText: string): { text: string; paths: str
     return false
   })
   return { text: lines.join("\n"), paths }
+}
+
+export function resolvePatchDeletePaths(paths: string[], directory: string): string[] {
+  const root = realpathSync(directory)
+  const safePaths: string[] = []
+
+  for (const path of paths) {
+    if (!path || path.includes("\0")) throw new Error("empty or invalid patch deletion path")
+    const target = resolve(root, path)
+    const rootRelative = relative(root, target)
+    if (
+      rootRelative === "" ||
+      rootRelative === ".." ||
+      rootRelative.startsWith(".." + sep) ||
+      isAbsolute(rootRelative)
+    ) {
+      throw new Error("patch deletion path escapes the OpenCode workspace: " + path)
+    }
+
+    const realParent = realpathSync(dirname(target))
+    const parentRelative = relative(root, realParent)
+    if (
+      parentRelative === ".." ||
+      parentRelative.startsWith(".." + sep) ||
+      isAbsolute(parentRelative)
+    ) {
+      throw new Error("patch deletion parent escapes the OpenCode workspace: " + path)
+    }
+    safePaths.push(join(realParent, basename(target)))
+  }
+
+  return [...new Set(safePaths)]
 }
 
 function hasRemainingOps(patchText: string): boolean {
@@ -562,8 +537,7 @@ const RmToTrash = {
   id: "rm-to-trash",
   async setup(ctx: V2Context) {
     const backend = resolveTrash()
-    if (!backend) return
-
+    const trashCommand = backend ? backend.argv.map(shellQuote).join(" ") : "trash"
     const directory = ctx.location?.directory ?? process.cwd()
 
     const registration = await ctx.tool.hook("execute.before", async (event) => {
@@ -583,7 +557,7 @@ const RmToTrash = {
             )
           }
           if (command.includes("rm")) {
-            const rewritten = rewriteRmCommand(command)
+            const rewritten = rewriteRmCommand(command, trashCommand)
             if (rewritten !== command) {
               args.command = rewritten
               event.input = args
@@ -598,17 +572,36 @@ const RmToTrash = {
         if (typeof patchText !== "string" || !patchText.includes("Delete File")) return
         const { text, paths } = splitPatchDeletes(patchText)
         if (paths.length === 0) return
+        if (!backend) {
+          throw new Error("rm-to-trash: no Trash backend is available; patch deletions were blocked to preserve data.")
+        }
+
+        let safePaths: string[]
         try {
-          await execFileAsync(backend.argv[0]!, [...backend.argv.slice(1), ...paths], {
-            cwd: directory,
-          })
-        } catch (err) {
+          safePaths = resolvePatchDeletePaths(paths, directory)
+        } catch (error) {
           throw new Error(
-            `rm-to-trash: failed to move to Trash: ${paths.join(", ")} (${
-              err instanceof Error ? err.message : String(err)
-            })`,
+            "rm-to-trash: rejected patch deletion path: " +
+              (error instanceof Error ? error.message : String(error)),
           )
         }
+
+        try {
+          await execFileAsync(
+            backend.argv[0]!,
+            [...backend.argv.slice(1), "--", ...safePaths],
+            { cwd: directory },
+          )
+        } catch (err) {
+          throw new Error(
+            "rm-to-trash: failed to move to Trash: " +
+              paths.join(", ") +
+              " (" +
+              (err instanceof Error ? err.message : String(err)) +
+              ")",
+          )
+        }
+
         if (!hasRemainingOps(text)) {
           throw new Error(
             `rm-to-trash: file(s) moved to Trash: ${paths.join(", ")}. The patch was deletion-only, nothing left to apply.`,
