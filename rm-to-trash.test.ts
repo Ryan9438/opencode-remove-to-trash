@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test"
-import { chmodSync, existsSync, mkdtempSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { FALLBACK_TRASH, findBlockedCommand, rewriteRmCommand, splitPatchDeletes } from "./rm-to-trash.ts"
+import { FALLBACK_TRASH, findBlockedCommand, resolvePatchDeletePaths, rewriteRmCommand, splitPatchDeletes } from "./rm-to-trash.ts"
 
 describe("rewriteRmCommand", () => {
   test("rewrites a leading rm and drops its flags", () => {
@@ -142,3 +142,118 @@ describe("findBlockedCommand", () => {
     expect(findBlockedCommand(`grep -r "unlink" src`)).toBeUndefined()
   })
 })
+
+
+describe("security regression coverage", () => {
+  test("rewrites shell command-position variants", () => {
+    const cases: Array<[string, string]> = [
+      ["! rm -rf victim", "! trash victim"],
+      ["{ rm -rf victim; }", "{ trash victim; }"],
+      ["FOO=1 rm -rf victim", "FOO=1 trash victim"],
+      ["cd build && rm -rf out", "cd build && trash out"],
+      ["xargs rm -f {}", "xargs trash {}"],
+      ["find . -exec rm -rf {} +", "find . -exec trash {} +"],
+      ["find . -execdir rm -rf {} \\;", "find . -execdir trash {} \\;"],
+      ["command rm -rf victim", "command trash victim"],
+      ["env rm -rf victim", "env trash victim"],
+      ["time rm -rf victim", "time trash victim"],
+      ["nohup rm -rf victim", "nohup trash victim"],
+      ["nice rm -rf victim", "nice trash victim"],
+      ["then rm -rf victim", "then trash victim"],
+      ["else rm -rf victim", "else trash victim"],
+    ]
+    for (const [input, expected] of cases) {
+      expect(rewriteRmCommand(input)).toBe(expected)
+    }
+  })
+
+  test("keeps end-of-options marker and option-like filenames", () => {
+    expect(rewriteRmCommand("rm -- -danger")).toBe("trash -- -danger")
+    expect(rewriteRmCommand("rm -rf -- -danger")).toBe("trash -- -danger")
+  })
+
+  test("blocks shell syntax and command-name obfuscation", () => {
+    const commands = [
+      "r''m -rf victim",
+      "r\\m -rf victim",
+      "/bin/rm -rf victim",
+      "/usr/bin/rm -rf victim",
+      "FOO=1 /bin/rm -rf victim",
+      "eval 'rm -rf victim'",
+      "eval 'echo safe; rm -rf victim'",
+      "env -S 'rm -rf victim'",
+      "bash -c 'rm -rf victim'",
+      "sh -c 'rm -rf victim'",
+      "zsh -c 'rm -rf victim'",
+      "find . -exec /bin/rm -rf {} \\;",
+      "find . -execdir /usr/bin/rm -rf {} +",
+      "$(rm -rf victim)",
+      "echo $(rm -rf victim)",
+      "echo $(rm -rf victim)",
+      "{ /bin/rm -rf victim; }",
+      "! /bin/rm -rf victim",
+      "sudo rm -rf victim",
+      "doas rm -rf victim",
+      "busybox rm -rf victim",
+      "toybox rm -rf victim",
+      "git clean -fdx",
+      "git reset --hard",
+      "rsync -a --delete source/ target/",
+      "python -c 'import os; os.remove(\"victim\")'",
+      "python -c 'import shutil; shutil.rmtree(\"victim\")'",
+      "node -e 'require(\"fs\").promises.rm(\"victim\", {recursive:true})'",
+      "node -e 'require(\"fs\").unlinkSync(\"victim\")'",
+      "ruby -e 'FileUtils.rm_rf(\"victim\")'",
+      "perl -e 'unlink \"victim\"'",
+      "php -r 'unlink(\"victim\");'",
+      "pwsh -Command 'Remove-Item victim -Recurse'",
+      "gio trash --empty",
+      "trash-empty",
+      "find . -delete",
+    ]
+    for (const command of commands) {
+      expect(findBlockedCommand(command), command).toBeDefined()
+    }
+  })
+
+  test("does not block ordinary text mentioning deletion commands", () => {
+    const commands = [
+      "echo rm -rf victim",
+      "echo 'rm -rf victim'",
+      "git commit -m 'remove old rm implementation'",
+      "grep -r 'unlink' src",
+      "printf '%s' 'git clean -fdx'",
+      "ls ~/.Trash",
+      "find . -name '*.tmp' -print",
+      "trash node_modules",
+      "rm -rf node_modules",
+    ]
+    for (const command of commands) {
+      expect(findBlockedCommand(command), command).toBeUndefined()
+    }
+  })
+
+  test("validates patch deletion paths stay inside workspace", () => {
+    const root = mkdtempSync(join(tmpdir(), "rm-to-trash-paths-"))
+    mkdirSync(join(root, "src"))
+    writeFileSync(join(root, "src", "file.ts"), "content")
+    expect(resolvePatchDeletePaths(["src/file.ts"], root)).toEqual([join(root, "src", "file.ts")])
+    expect(() => resolvePatchDeletePaths(["../outside.txt"], root)).toThrow()
+    expect(() => resolvePatchDeletePaths([join(root, "src", "file.ts")], root)).toThrow()
+    expect(() => resolvePatchDeletePaths(["."], root)).toThrow()
+  })
+
+  test("rejects patch paths whose parent symlink escapes workspace", () => {
+    const root = mkdtempSync(join(tmpdir(), "rm-to-trash-symlink-"))
+    const outside = mkdtempSync(join(tmpdir(), "rm-to-trash-outside-"))
+    symlinkSync(outside, join(root, "escape"), "dir")
+    expect(() => resolvePatchDeletePaths(["escape/secret.txt"], root)).toThrow()
+  })
+
+  test("fallback handles XDG defaults and option terminator", () => {
+    expect(FALLBACK_TRASH).toContain('data=$XDG_DATA_HOME')
+    expect(FALLBACK_TRASH).toContain('if [ "$#" -gt 0 ] && [ "$1" = "--" ]; then shift; fi')
+    expect(FALLBACK_TRASH).toContain("mv -n --")
+  })
+})
+
